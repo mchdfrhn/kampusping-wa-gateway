@@ -6,7 +6,12 @@ import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-import { createBaileysClient, DisconnectReason, STABLE_CONNECTION_MS } from './baileys.js';
+import {
+  CONNECTION_FAILURE_CODE,
+  createBaileysClient,
+  DisconnectReason,
+  STABLE_CONNECTION_MS,
+} from './baileys.js';
 import type { GatewayEvent } from './client.js';
 import { closeWith, fakeBaileysDeps, type FakeDepsOptions } from './test/fake-socket.js';
 import { captureLogger, flush, silentLogger, withTempDir } from './test/fakes.js';
@@ -254,6 +259,66 @@ describe('Baileys client wiring', () => {
       await reconnectOnce(fake, 2);
       expect(fake.versionFetches()).toBe(1);
       expect(fake.versionsUsed).toEqual([undefined, undefined]);
+    });
+  });
+
+  // WhatsApp answers an outdated client version with 405 on every connect. A gateway that runs for
+  // weeks must not keep the version it fetched at start: it fetches again after a 405.
+  it('test_405_close_discards_the_cached_wa_version_and_fetches_a_new_one', async () => {
+    await withTempDir(async (dir) => {
+      let call = 0;
+      const { fake } = await startClient(dir, silentLogger(), {
+        fetchVersion: () => {
+          call += 1;
+          return Promise.resolve({ version: [2, 3000, call], isLatest: true });
+        },
+      });
+      fake.sockets.at(-1)!.emit('connection.update', closeWith(CONNECTION_FAILURE_CODE));
+      fake.fireLast();
+      await fake.waitForSockets(2);
+      expect(fake.versionFetches()).toBe(2);
+      expect(fake.versionsUsed).toEqual([
+        [2, 3000, 1],
+        [2, 3000, 2],
+      ]);
+    });
+  });
+
+  it('test_405_close_after_a_failed_wa_version_fetch_tries_the_fetch_again', async () => {
+    await withTempDir(async (dir) => {
+      let call = 0;
+      const { fake } = await startClient(dir, silentLogger(), {
+        fetchVersion: () => {
+          call += 1;
+          return Promise.resolve({ version: [2, 3000, call], isLatest: call > 1 });
+        },
+      });
+      fake.sockets.at(-1)!.emit('connection.update', closeWith(CONNECTION_FAILURE_CODE));
+      fake.fireLast();
+      await fake.waitForSockets(2);
+      expect(fake.versionsUsed).toEqual([undefined, [2, 3000, 2]]);
+    });
+  });
+
+  it('test_405_close_warns_that_the_wa_version_may_be_outdated', async () => {
+    await withTempDir(async (dir) => {
+      const { logger, lines } = captureLogger();
+      const { fake } = await startClient(dir, logger);
+      fake.sockets.at(-1)!.emit('connection.update', closeWith(CONNECTION_FAILURE_CODE));
+      await flush();
+      const warned = warnings(lines).filter((line) => line.includes('WhatsApp Web version'));
+      expect(warned).toHaveLength(1);
+      expect(warned[0]).toContain('"code":405');
+    });
+  });
+
+  it('test_405_close_with_version_fetch_disabled_does_not_fetch', async () => {
+    await withTempDir(async (dir) => {
+      const { fake } = await startClient(dir, silentLogger(), {}, false);
+      fake.sockets.at(-1)!.emit('connection.update', closeWith(CONNECTION_FAILURE_CODE));
+      fake.fireLast();
+      await fake.waitForSockets(2);
+      expect(fake.versionFetches()).toBe(0);
     });
   });
 
