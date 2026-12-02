@@ -37,7 +37,9 @@ All versions are exact (no `^`). Notes on Baileys 6.7.24:
   (`raw.githubusercontent.com`, `fetchLatestBaileysVersion`, 5 s timeout) once per process for the
   current WhatsApp Web version. Only three positive integers are accepted. An invalid answer is
   ignored with a warning (and asked again on the next connect); a failed fetch uses the version
-  bundled with Baileys for the rest of the process. The trade-off: fetching stays current when
+  bundled with Baileys until the next 405. A 405 close ("Connection Failure": WhatsApp no longer
+  accepts the version in use) discards the cached version, so a gateway that runs for weeks asks
+  GitHub again before its next attempt (logged as a warning). The trade-off: fetching stays current when
   WhatsApp retires old versions (pairing failing with "Connection Failure", 405), while
   `WA_FETCH_WA_VERSION=false` is reproducible and makes no network call, but the bundled version
   ages until Baileys is updated.

@@ -124,6 +124,12 @@ export function eventFromMessageUpdate(update: WAMessageUpdate): GatewayEvent | 
 // Reconnect policy (pure, unit-tested)
 // ---------------------------------------------------------------------------------------------
 
+/**
+ * What WhatsApp answers ("Connection Failure") when the client announces a WhatsApp Web version it
+ * no longer accepts. It repeats on every connect until a newer version is used.
+ */
+export const CONNECTION_FAILURE_CODE = 405;
+
 /** A connection must stay open this long before the backoff (and the restart cap) start over. */
 export const STABLE_CONNECTION_MS = 60_000;
 /** At most this many immediate `restartRequired` restarts in a row; later ones back off. */
@@ -411,7 +417,7 @@ export function createBaileysClient(options: BaileysClientOptions): WaClient {
   let cancelCleanup: (() => void) | undefined;
   let stopped = false;
   let version: WAVersion | undefined;
-  // Fetch at most once per process; only an invalid answer allows another try.
+  // Fetched once and reused, until WhatsApp answers 405 (version too old) or the answer was invalid.
   let versionSettled = options.fetchWaVersion === false;
   const pendingWrites = new Set<Promise<unknown>>();
   const trackWrite = (write: Promise<unknown>): void => {
@@ -516,6 +522,21 @@ export function createBaileysClient(options: BaileysClientOptions): WaClient {
     const plan = planAfterClose(code, reconnect, deps.now(), policy, waitingForScan);
     reconnect = plan.next;
     if (stopped) return;
+    if (code === CONNECTION_FAILURE_CODE) {
+      // The version fetched at start (or the bundled one) has aged out: forget it, so the next
+      // attempt asks GitHub again instead of repeating the same rejected version for weeks.
+      const refetch = options.fetchWaVersion !== false;
+      if (refetch) {
+        version = undefined;
+        versionSettled = false;
+      }
+      logger.warn(
+        { code },
+        refetch
+          ? 'WhatsApp refused the connection; the WhatsApp Web version may be outdated, fetching it again before the next attempt'
+          : 'WhatsApp refused the connection; the WhatsApp Web version may be outdated (WA_FETCH_WA_VERSION is off: turn it on or upgrade Baileys)',
+      );
+    }
     const { action } = plan;
     if (waitingForScan && code === DisconnectReason.timedOut) {
       // The unscanned QR simply expired: show "connecting" until the next one, not "disconnected".
