@@ -1,7 +1,7 @@
 import { Writable } from 'node:stream';
 import { describe, expect, it } from 'vitest';
 
-import { createBaileysLogger, createLogger } from './logging.js';
+import { createBaileysLogger, createLogger, muteLibsignalConsole } from './logging.js';
 import { captureLogger } from './test/fakes.js';
 
 describe('logging', () => {
@@ -80,5 +80,38 @@ describe('logging', () => {
     expect(output).toContain('hello');
     expect(output).not.toContain('top-secret');
     expect(output).not.toContain('Halo Budi');
+  });
+
+  it('test_libsignal_console_dumps_are_swallowed_and_others_pass_through', () => {
+    const { logger, lines } = captureLogger('trace');
+    const passed: unknown[][] = [];
+    const target = {
+      log: (...args: unknown[]) => passed.push(['log', ...args]),
+      info: (...args: unknown[]) => passed.push(['info', ...args]),
+      warn: (...args: unknown[]) => passed.push(['warn', ...args]),
+      error: (...args: unknown[]) => passed.push(['error', ...args]),
+    };
+    const restore = muteLibsignalConsole(logger, target);
+    const session = {
+      currentRatchet: { ephemeralKeyPair: { privKey: Buffer.from('secret-key') } },
+    };
+
+    target.info('Closing session:', session);
+    target.info('Opening session:', session);
+    target.info('Removing old closed session:', session);
+    target.warn('Session already closed', session);
+    target.error('Session error:Error: Bad MAC', 'stack at 6281234567890');
+    target.info('an unrelated line');
+
+    expect(passed).toEqual([['info', 'an unrelated line']]);
+    const output = lines.join('\n');
+    expect(output).toContain('Closing session');
+    expect(output).not.toContain('secret-key');
+    expect(output).not.toContain('6281234567890');
+    expect(output).not.toContain('privKey');
+
+    restore();
+    target.info('Closing session:', session);
+    expect(passed).toHaveLength(2);
   });
 });

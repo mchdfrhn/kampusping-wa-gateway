@@ -21,6 +21,7 @@ import {
   type WaClient,
 } from './client.js';
 import type { DedupeStore } from './dedupe.js';
+import { describeError } from './logging.js';
 import { createMessageSender, type SendRequest } from './send.js';
 
 /** Hooks the receipt relay uses to hold delivery receipts until the backend knows the id. */
@@ -165,8 +166,18 @@ export function createApp(options: AppOptions): GatewayApp {
         logger.warn({ ref: parsed.clientRef }, 'send refused: session not connected');
         return reply.code(503).send({ error: 'disconnected' });
       }
-      logger.error({ ref: parsed.clientRef, ...errorFacts(error) }, 'send failed');
-      return reply.code(500).send({ error: 'internal' });
+      // The session is up (a disconnect became DisconnectedError above) but WhatsApp or Baileys
+      // refused this one message: 502 tells the backend to retry this message later and go on
+      // with the rest, instead of treating the whole provider as down.
+      logger.error(
+        {
+          ref: parsed.clientRef,
+          ...errorFacts(error),
+          err_detail: describeError(error, [parsed.text]),
+        },
+        'send failed',
+      );
+      return reply.code(502).send({ error: 'send_failed' });
     }
   });
 

@@ -7,7 +7,7 @@ import { existsSync } from 'node:fs';
 
 import { createBaileysClient } from './baileys.js';
 import { ConfigError, loadConfig } from './config.js';
-import { createLogger } from './logging.js';
+import { createLogger, muteLibsignalConsole } from './logging.js';
 import { createGateway } from './server.js';
 
 function loadDotEnv(): void {
@@ -29,6 +29,8 @@ async function main(): Promise<void> {
   }
 
   const logger = createLogger(config.logLevel);
+  // libsignal prints session records (private keys included) with console.info: keep them out.
+  muteLibsignalConsole(logger);
   const client = createBaileysClient({
     authDir: config.authDir,
     logger,

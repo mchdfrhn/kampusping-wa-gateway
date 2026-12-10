@@ -187,14 +187,43 @@ describe('gateway HTTP API', () => {
     });
   });
 
-  it('test_send_unexpected_failure_is_500_internal', async () => {
+  it('test_send_failure_while_connected_is_502_send_failed', async () => {
     await withTempDir(async (dir) => {
       const { app, client, dedupe } = await harness(dir);
       client.sendImpl = () => Promise.reject(new Error('socket exploded'));
       const response = await send(app, message());
-      expect(response.statusCode).toBe(500);
-      expect(response.json()).toEqual({ error: 'internal' });
+      expect(response.statusCode).toBe(502);
+      expect(response.json()).toEqual({ error: 'send_failed' });
       expect(dedupe.get('msg-1')).toBeUndefined();
+    });
+  });
+
+  it('test_send_failure_logs_a_masked_error_detail', async () => {
+    await withTempDir(async (dir) => {
+      const { logger, lines } = captureLogger('trace');
+      const { app, client } = await harness(dir, { logger });
+      const boom = Object.assign(new Error('bad-request for 6281234567890@s.whatsapp.net'), {
+        output: { statusCode: 500 },
+        data: { tag: 'error', attrs: { code: '400', text: 'bad-request' }, content: 'raw node' },
+      });
+      client.sendImpl = () => Promise.reject(boom);
+      await send(app, message());
+
+      const failure = lines
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+        .find((entry) => entry.msg === 'send failed');
+      expect(failure).toMatchObject({
+        ref: 'msg-1',
+        err_type: 'Error',
+        err_code: 500,
+        err_detail: {
+          message: expect.stringContaining('bad-request') as unknown,
+          data: { tag: 'error', code: '400', text: 'bad-request' },
+        },
+      });
+      const output = lines.join('\n');
+      expect(output).not.toContain('6281234567890');
+      expect(output).not.toContain('raw node');
     });
   });
 
@@ -386,7 +415,7 @@ describe('gateway HTTP API', () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
       fail(new Error('lost'));
       const responses = await Promise.all(pending);
-      expect(responses.map((response) => response.statusCode)).toEqual([500, 500]);
+      expect(responses.map((response) => response.statusCode)).toEqual([502, 502]);
       expect(calls).toBe(1);
     });
   });
@@ -395,7 +424,7 @@ describe('gateway HTTP API', () => {
     await withTempDir(async (dir) => {
       const { app, client, dedupe } = await harness(dir);
       client.sendImpl = () => Promise.reject(new Error('timeout'));
-      expect((await send(app, message('msg-r'))).statusCode).toBe(500);
+      expect((await send(app, message('msg-r'))).statusCode).toBe(502);
       expect(dedupe.get('msg-r')).toBeUndefined();
 
       client.state = 'disconnected';
