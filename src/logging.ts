@@ -133,3 +133,96 @@ export function createBaileysLogger(
     error: emit('error'),
   };
 }
+
+/**
+ * A failed send's error, safe to log: its message without the given secrets (the outgoing text)
+ * or quoted parts, phone-like digit runs masked, cut to 200 characters and, for a Baileys Boom error, its `data` (usually the server's error node: tag and
+ * attrs such as code/text) through `sanitizeForLog`, which drops node content.
+ */
+export function describeError(
+  error: unknown,
+  secrets: readonly string[] = [],
+): { message?: string; data?: unknown } {
+  if (typeof error !== 'object' || error === null) return {};
+  const detail: { message?: string; data?: unknown } = {};
+  const { message, data } = error as { message?: unknown; data?: unknown };
+  if (typeof message === 'string' && message !== '') {
+    let safe = message;
+    // A library message may quote the outgoing text: drop it and anything in quotes.
+    for (const secret of secrets) if (secret !== '') safe = safe.split(secret).join('[redacted]');
+    safe = safe.replace(/"[^"]*"|'[^']*'|`[^`]*`/g, '[redacted]');
+    detail.message = redactDigits(safe).slice(0, 200);
+  }
+  if (data !== undefined && data !== null) detail.data = describeErrorData(data);
+  return detail;
+}
+
+/** A WhatsApp error node (`{tag, attrs: {code, text}}`) keeps its code and text; else sanitize. */
+function describeErrorData(data: unknown): unknown {
+  const node = data as { tag?: unknown; attrs?: { code?: unknown; text?: unknown } };
+  const attrs =
+    typeof node === 'object' && node.attrs && typeof node.attrs === 'object'
+      ? node.attrs
+      : undefined;
+  if (
+    typeof node.tag === 'string' &&
+    attrs &&
+    (typeof attrs.code === 'string' || typeof attrs.text === 'string')
+  ) {
+    const short = (value: unknown) =>
+      typeof value === 'string' ? redactDigits(value).slice(0, 80) : undefined;
+    return { tag: node.tag, code: short(attrs.code), text: short(attrs.text) };
+  }
+  return sanitizeForLog(data);
+}
+
+/** The console methods libsignal writes to. */
+export interface ConsoleLike {
+  log: (...args: unknown[]) => void;
+  info: (...args: unknown[]) => void;
+  warn: (...args: unknown[]) => void;
+  error: (...args: unknown[]) => void;
+}
+
+/**
+ * Lines libsignal prints with `console.*`. Several pass the whole session record as the second
+ * argument, private keys included, so the line is never printed; only its masked first string
+ * goes to the gateway logger at debug level.
+ */
+const LIBSIGNAL_PREFIXES = [
+  'Closing session',
+  'Opening session',
+  'Removing old closed session',
+  'Migrating session',
+  'Session already closed',
+  'Session already open',
+  'Closing open session',
+  'Closing stale open session',
+  'Session error:',
+  'Failed to decrypt message with any known session',
+  'Decrypted message with closed session',
+  'V1 session storage migration error',
+  'Unhandled bucket type',
+  'WARNING: Expected pubkey',
+];
+
+/** Route libsignal's console output to `logger`; returns a function that restores the console. */
+export function muteLibsignalConsole(logger: Logger, target: ConsoleLike = console): () => void {
+  const methods = ['log', 'info', 'warn', 'error'] as const;
+  const originals = methods.map((method) => target[method]);
+  for (const [index, method] of methods.entries()) {
+    const original = originals[index]!;
+    target[method] = (...args: unknown[]) => {
+      const first = args[0];
+      if (typeof first === 'string' && LIBSIGNAL_PREFIXES.some((p) => first.startsWith(p))) {
+        // The first string can embed an error message (e.g. "Session error:Error: Bad MAC").
+        logger.debug({ lib: 'libsignal' }, redactDigits(first.split('\n')[0]!).slice(0, 120));
+        return;
+      }
+      original.apply(target, args);
+    };
+  }
+  return () => {
+    for (const [index, method] of methods.entries()) target[method] = originals[index]!;
+  };
+}
