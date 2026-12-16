@@ -10,6 +10,7 @@ import {
   CONNECTION_FAILURE_CODE,
   createBaileysClient,
   DisconnectReason,
+  LOGOUT_TIMEOUT_MS,
   STABLE_CONNECTION_MS,
 } from './baileys.js';
 import type { GatewayEvent } from './client.js';
@@ -46,6 +47,8 @@ describe('Baileys client wiring', () => {
     [DisconnectReason.connectionReplaced, 'replaced'],
     [DisconnectReason.forbidden, 'forbidden'],
     [DisconnectReason.loggedOut, 'logged out'],
+    [DisconnectReason.badSession, 'bad session'],
+    [DisconnectReason.multideviceMismatch, 'multidevice mismatch'],
   ] as const) {
     it(`test_terminal_close_${name.replace(' ', '_')}_stays_disconnected_and_warns_once`, async () => {
       await withTempDir(async (dir) => {
@@ -392,6 +395,120 @@ describe('Baileys client wiring', () => {
 
       fake.fireTimer(2000);
       await fake.waitForSockets(2); // reconnects with the session that is still in place
+    });
+  });
+
+  it('test_stop_waits_for_in_flight_credential_writes', async () => {
+    await withTempDir(async (dir) => {
+      let releaseSave: () => void = () => undefined;
+      const saveGate = new Promise<void>((resolve) => {
+        releaseSave = resolve;
+      });
+      let writeFinished = false;
+      const { client, fake } = await startClient(dir, silentLogger(), {
+        saveCreds: async () => {
+          await saveGate;
+          writeFinished = true;
+        },
+      });
+      fake.sockets[0]!.emit('connection.update', { connection: 'open' });
+      fake.sockets[0]!.emit('creds.update', {});
+
+      let stopped = false;
+      const stopping = client.stop!().then(() => {
+        stopped = true;
+      });
+      await flush();
+      expect(stopped).toBe(false);
+
+      releaseSave();
+      await stopping;
+      expect(writeFinished).toBe(true);
+      expect(stopped).toBe(true);
+      expect(fake.sockets[0]!.endCalls).toBe(1);
+    });
+  });
+
+  it('test_concurrent_logout_calls_share_one_session_swap', async () => {
+    await withTempDir(async (dir) => {
+      let releaseSwap: () => void = () => undefined;
+      const swapGate = new Promise<void>((resolve) => {
+        releaseSwap = resolve;
+      });
+      let swapCalls = 0;
+      const { client, fake } = await startClient(dir, silentLogger(), {
+        swapAuthDir: async () => {
+          swapCalls += 1;
+          await swapGate;
+        },
+      });
+      const first = fake.sockets[0]!;
+      first.emit('connection.update', { connection: 'open' });
+
+      const firstLogout = client.logout();
+      const secondLogout = client.logout();
+      await flush();
+      expect(swapCalls).toBe(1);
+
+      releaseSwap();
+      await Promise.all([firstLogout, secondLogout]);
+      await fake.waitForSockets(2);
+      expect(first.logoutCalls).toBe(1);
+      expect(swapCalls).toBe(1);
+      expect(fake.sockets).toHaveLength(2);
+    });
+  });
+
+  it('test_hung_socket_logout_times_out_and_replaces_session', async () => {
+    await withTempDir(async (dir) => {
+      const { logger, lines } = captureLogger();
+      const { client, fake } = await startClient(dir, logger);
+      const first = fake.sockets[0]!;
+      first.emit('connection.update', { connection: 'open' });
+      first.logoutImpl = () => new Promise<void>(() => undefined);
+
+      const loggingOut = client.logout();
+      await flush();
+      expect(fake.pendingTimers().map((timer) => timer.ms)).toContain(LOGOUT_TIMEOUT_MS);
+
+      fake.fireTimer(LOGOUT_TIMEOUT_MS);
+      await loggingOut;
+      await fake.waitForSockets(2);
+
+      expect(first.endCalls).toBe(1);
+      expect(warnings(lines).some((line) => line.includes('logout request timed out'))).toBe(true);
+      expect(fake.sockets).toHaveLength(2);
+    });
+  });
+
+  it('test_start_closes_any_previous_socket_before_opening_a_new_one', async () => {
+    await withTempDir(async (dir) => {
+      const { client, fake } = await startClient(dir);
+      const first = fake.sockets[0]!;
+      first.emit('connection.update', { connection: 'open' });
+
+      await client.start();
+      await fake.waitForSockets(2);
+      expect(first.endCalls).toBe(1);
+      expect(fake.sockets).toHaveLength(2);
+    });
+  });
+
+  it('test_send_failure_evicts_cached_jid_so_next_send_rechecks_whatsapp', async () => {
+    await withTempDir(async (dir) => {
+      const { client, fake } = await startClient(dir);
+      const socket = fake.sockets[0]!;
+      socket.emit('connection.update', { connection: 'open' });
+
+      await client.sendText('+6281234567890', 'first');
+      expect(socket.onWhatsAppCalls).toBe(1);
+
+      socket.sendMessageImpl = () => Promise.reject(new Error('recipient error'));
+      await expect(client.sendText('+6281234567890', 'second')).rejects.toThrow('recipient error');
+
+      socket.sendMessageImpl = undefined;
+      await client.sendText('+6281234567890', 'third');
+      expect(socket.onWhatsAppCalls).toBe(2);
     });
   });
 });

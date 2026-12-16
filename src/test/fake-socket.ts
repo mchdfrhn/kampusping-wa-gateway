@@ -12,9 +12,15 @@ type Listener = (arg: unknown) => void;
 export class FakeSocket implements SocketLike {
   readonly listeners = new Map<string, Listener[]>();
   readonly sent: { jid: string; text: string }[] = [];
+  onWhatsAppCalls = 0;
   logoutCalls = 0;
   endCalls = 0;
   registered = true;
+  logoutImpl?: () => Promise<void>;
+  sendMessageImpl?: (
+    jid: string,
+    content: { text: string },
+  ) => ReturnType<SocketLike['sendMessage']>;
   private counter = 0;
 
   readonly ev: SocketLike['ev'] = {
@@ -30,10 +36,12 @@ export class FakeSocket implements SocketLike {
   }
 
   onWhatsApp(...jids: string[]): Promise<{ jid: string; exists: unknown }[] | undefined> {
+    this.onWhatsAppCalls += 1;
     return Promise.resolve(this.registered ? jids.map((jid) => ({ jid, exists: true })) : []);
   }
 
   sendMessage(jid: string, content: { text: string }) {
+    if (this.sendMessageImpl) return this.sendMessageImpl(jid, content);
     this.counter += 1;
     this.sent.push({ jid, text: content.text });
     return Promise.resolve({
@@ -44,7 +52,7 @@ export class FakeSocket implements SocketLike {
 
   logout(): Promise<void> {
     this.logoutCalls += 1;
-    return Promise.resolve();
+    return this.logoutImpl ? this.logoutImpl() : Promise.resolve();
   }
 
   end(): void {

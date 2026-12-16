@@ -20,6 +20,8 @@ vi.mock('@whiskeysockets/baileys', async (importOriginal) => {
     makeWASocket: blockedSocket,
     fetchLatestBaileysVersion: () =>
       Promise.reject(new Error(`${NETWORK_BLOCKED}: fetchLatestBaileysVersion`)),
+    fetchLatestWaWebVersion: () =>
+      Promise.reject(new Error(`${NETWORK_BLOCKED}: fetchLatestWaWebVersion`)),
   };
 });
 

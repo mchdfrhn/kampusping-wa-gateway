@@ -20,26 +20,26 @@ Backend API ◄──webhook (HMAC-signed)── gateway: delivery receipts, con
 
 ## Stack and pinned versions
 
-| Package                                 | Version                                   | Why this one                                                                                                                                                                                                                     |
-| --------------------------------------- | ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@whiskeysockets/baileys`               | `6.7.24`                                  | Latest **stable** release (dist-tag `legacy`, 2026-07-29). The `latest` dist-tag points at `7.0.0-rc14`, a release candidate; v7 is not used until it is final. Upgrading means re-reading the typings used in `src/baileys.ts`. |
-| `fastify`                               | `5.12.7`                                  | HTTP server (latest).                                                                                                                                                                                                            |
-| `pino`                                  | `9.14.0`                                  | Logger; the same major as Baileys and Fastify use, so one copy is installed.                                                                                                                                                     |
-| TypeScript / Vitest / ESLint / Prettier | `5.9.3` / `4.1.12` / `10.14.0` / `3.9.10` | Dev tooling. Vitest 4 (not 5) and `@types/node` 20 because the runtime target is Node 20+.                                                                                                                                       |
+| Package                                 | Version                                   | Why this one                                                                                                                                                          |
+| --------------------------------------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@whiskeysockets/baileys`               | `7.2.3`                                   | Latest **stable** release (`latest` dist-tag) with WhatsApp LID and auto session recreation support. Upgrading means re-reading the typings used in `src/baileys.ts`. |
+| `fastify`                               | `5.12.7`                                  | HTTP server (latest).                                                                                                                                                 |
+| `pino`                                  | `9.14.0`                                  | Logger; the same major as Baileys and Fastify use, so one copy is installed.                                                                                          |
+| TypeScript / Vitest / ESLint / Prettier | `5.9.3` / `4.1.12` / `10.14.0` / `3.9.10` | Dev tooling. Vitest 4 (not 5) and `@types/node` 20 because the runtime target is Node 20+.                                                                            |
 
-All versions are exact (no `^`). Notes on Baileys 6.7.24:
+All versions are exact (no `^`). Notes on Baileys 7.2.3:
 
-- It depends on `libsignal` straight from GitHub (`whiskeysockets/libsignal-node`, pinned to a
-  commit in `package-lock.json`). The lockfile records a `git+ssh` URL, but npm downloads public
-  GitHub dependencies as an HTTPS tarball, so `npm ci` works without SSH keys (checked) as long as
-  github.com is reachable. `libsignal` is **GPL-3.0** licensed.
+- Upgrading from Baileys 6.x to 7.x introduces LID-aware session state keys; if an existing
+  `auth_state/` session from 6.x fails to send or decrypt, re-pair via `POST /logout` to generate
+  a clean session.
 - WhatsApp Web version (`WA_FETCH_WA_VERSION`): by default the gateway asks GitHub
-  (`raw.githubusercontent.com`, `fetchLatestBaileysVersion`, 5 s timeout) once per process for the
+  (`raw.githubusercontent.com`, `fetchLatestBaileysVersion`, falling back to
+  `fetchLatestWaWebVersion` from `web.whatsapp.com/sw.js`, 5 s timeout) once per process for the
   current WhatsApp Web version. Only three positive integers are accepted. An invalid answer is
   ignored with a warning (and asked again on the next connect); a failed fetch uses the version
   bundled with Baileys until the next 405. A 405 close ("Connection Failure": WhatsApp no longer
   accepts the version in use) discards the cached version, so a gateway that runs for weeks asks
-  GitHub again before its next attempt (logged as a warning). The trade-off: fetching stays current when
+  again before its next attempt (logged as a warning). The trade-off: fetching stays current when
   WhatsApp retires old versions (pairing failing with "Connection Failure", 405), while
   `WA_FETCH_WA_VERSION=false` is reproducible and makes no network call, but the bundled version
   ages until Baileys is updated.
@@ -170,7 +170,9 @@ banned:
   - logged out (device unlinked on the phone): recover with `POST /logout`, which shows a new QR;
   - connection replaced (another process uses the same session): stop the other process, then
     restart the gateway;
-  - forbidden (number restricted or banned): check the phone first.
+  - forbidden (number restricted or banned): check the phone first;
+  - bad session (`500`) or multidevice mismatch (`411`): recover with `POST /logout`, which moves
+    the broken session aside and shows a new QR.
   - After a terminal close there is no connected socket, so `POST /logout` only resets the
     session locally (it moves the folder aside and shows a new QR); unlink the old device on the
     phone under WhatsApp > Linked devices.
