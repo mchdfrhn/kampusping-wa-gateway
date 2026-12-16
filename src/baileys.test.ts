@@ -46,11 +46,13 @@ describe('Baileys mapping helpers', () => {
     });
   });
 
-  it('test_reconnect_policy_treats_logged_out_replaced_and_forbidden_as_terminal', () => {
+  it('test_reconnect_policy_treats_terminal_disconnect_reasons_as_terminal', () => {
     const cases = [
       [DisconnectReason.loggedOut, 'logged_out'],
       [DisconnectReason.connectionReplaced, 'replaced'],
       [DisconnectReason.forbidden, 'forbidden'],
+      [DisconnectReason.badSession, 'bad_session'],
+      [DisconnectReason.multideviceMismatch, 'multidevice_mismatch'],
     ] as const;
     for (const [code, reason] of cases) {
       const { action } = planAfterClose(code, INITIAL_RECONNECT_STATE, 0, POLICY);
@@ -197,6 +199,11 @@ describe('Baileys mapping helpers', () => {
     expect(isConnectionError(boom(DisconnectReason.connectionClosed))).toBe(true);
     expect(isConnectionError(boom(DisconnectReason.connectionLost))).toBe(true);
     expect(isConnectionError(boom(DisconnectReason.connectionReplaced))).toBe(true);
+    expect(isConnectionError(boom(DisconnectReason.timedOut))).toBe(true);
+    expect(isConnectionError(boom(DisconnectReason.restartRequired))).toBe(true);
+    expect(isConnectionError(boom(DisconnectReason.loggedOut))).toBe(true);
+    expect(isConnectionError(boom(DisconnectReason.unavailableService))).toBe(true);
+    expect(isConnectionError(boom(DisconnectReason.badSession))).toBe(true);
     expect(isConnectionError(boom(400))).toBe(false);
     expect(isConnectionError(new Error('x'))).toBe(false);
   });

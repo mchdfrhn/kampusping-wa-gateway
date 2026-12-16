@@ -25,6 +25,7 @@ import makeWASocket, {
   type ConnectionState,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   makeCacheableSignalKeyStore,
   type proto,
   useMultiFileAuthState,
@@ -88,6 +89,11 @@ const CONNECTION_ERROR_CODES = new Set<number>([
   DisconnectReason.connectionClosed,
   DisconnectReason.connectionLost,
   DisconnectReason.connectionReplaced,
+  DisconnectReason.timedOut,
+  DisconnectReason.restartRequired,
+  DisconnectReason.loggedOut,
+  DisconnectReason.unavailableService,
+  DisconnectReason.badSession,
 ]);
 
 /** Errors meaning "the socket is gone" (HTTP 503 for the caller, who retries later). */
@@ -146,7 +152,8 @@ export interface ReconnectState {
 
 export const INITIAL_RECONNECT_STATE: ReconnectState = { attempt: 0, restarts: 0, openedAt: null };
 
-export type TerminalReason = 'logged_out' | 'replaced' | 'forbidden';
+export type TerminalReason =
+  'logged_out' | 'replaced' | 'forbidden' | 'bad_session' | 'multidevice_mismatch';
 
 export type CloseAction =
   | { kind: 'terminal'; reason: TerminalReason }
@@ -165,6 +172,9 @@ const TERMINAL_CODES = new Map<number, TerminalReason>([
   [DisconnectReason.connectionReplaced, 'replaced'],
   // WhatsApp refused the session (restricted or banned number): retrying makes it worse.
   [DisconnectReason.forbidden, 'forbidden'],
+  // Session keys or multidevice state are invalid and require a fresh QR pairing.
+  [DisconnectReason.badSession, 'bad_session'],
+  [DisconnectReason.multideviceMismatch, 'multidevice_mismatch'],
 ]);
 
 /**
@@ -254,6 +264,9 @@ class BoundedMap<K, V> {
       if (!oldest.done) this.map.delete(oldest.value);
     }
   }
+  delete(key: K): void {
+    this.map.delete(key);
+  }
   clear(): void {
     this.map.clear();
   }
@@ -272,9 +285,12 @@ export interface SocketLike {
     on<K extends SocketEventName>(event: K, listener: (arg: BaileysEventMap[K]) => void): void;
   };
   onWhatsApp(...jids: string[]): Promise<{ jid: string; exists: unknown }[] | undefined>;
-  sendMessage(jid: string, content: { text: string }): Promise<proto.WebMessageInfo | undefined>;
+  sendMessage(
+    jid: string,
+    content: { text: string },
+  ): Promise<{ key?: proto.IMessageKey | null; message?: proto.IMessage | null } | undefined>;
   logout(): Promise<void>;
-  end(error: Error | undefined): void;
+  end(error: Error | undefined): void | Promise<void>;
 }
 
 export interface AuthHandle {
@@ -302,6 +318,10 @@ export interface BaileysDeps {
 }
 
 const VERSION_FETCH_TIMEOUT_MS = 5000;
+const CONNECT_TIMEOUT_MS = 20_000;
+const KEEP_ALIVE_INTERVAL_MS = 25_000;
+const DEFAULT_QUERY_TIMEOUT_MS = 30_000;
+export const LOGOUT_TIMEOUT_MS = 5_000;
 
 export const realDeps: BaileysDeps = {
   loadAuthState: (dir) => useMultiFileAuthState(dir),
@@ -309,16 +329,29 @@ export const realDeps: BaileysDeps = {
     makeWASocket({
       auth: {
         creds: config.auth.creds,
-        keys: makeCacheableSignalKeyStore(config.auth.keys, config.logger),
+        keys: config.auth.keys
+          ? makeCacheableSignalKeyStore(config.auth.keys, config.logger)
+          : config.auth.keys,
       },
       logger: config.logger,
       browser: Browsers.ubuntu('KampusPing'),
+      connectTimeoutMs: CONNECT_TIMEOUT_MS,
+      keepAliveIntervalMs: KEEP_ALIVE_INTERVAL_MS,
+      defaultQueryTimeoutMs: DEFAULT_QUERY_TIMEOUT_MS,
       markOnlineOnConnect: false,
       syncFullHistory: false,
       getMessage: config.getMessage,
       ...(config.version ? { version: config.version } : {}),
     }),
-  fetchVersion: () => fetchLatestBaileysVersion({ timeout: VERSION_FETCH_TIMEOUT_MS }),
+  fetchVersion: async () => {
+    const primary = await fetchLatestBaileysVersion({
+      signal: AbortSignal.timeout(VERSION_FETCH_TIMEOUT_MS),
+    });
+    if (primary.isLatest) return primary;
+    return fetchLatestWaWebVersion({
+      signal: AbortSignal.timeout(VERSION_FETCH_TIMEOUT_MS),
+    });
+  },
   now: () => Date.now(),
   setTimer: (fn, ms) => {
     const timer = setTimeout(fn, ms);
@@ -350,6 +383,12 @@ const TERMINAL_HINTS: Record<TerminalReason, string> = {
   forbidden:
     'WhatsApp refused the session (the number may be restricted or banned). Not reconnecting. ' +
     'Check the phone before restarting the gateway or pairing again.',
+  bad_session:
+    'WhatsApp reported a bad session (code 500). Not reconnecting. Pair again with ' +
+    'POST /logout (the disconnect action in the KampusPing settings), which shows a new QR code.',
+  multidevice_mismatch:
+    'WhatsApp reported a multidevice mismatch (code 411). Not reconnecting. Pair again with ' +
+    'POST /logout (the disconnect action in the KampusPing settings), which shows a new QR code.',
 };
 
 /**
@@ -382,6 +421,8 @@ export function gateAuthHandle(
           },
         }
       : {}),
+    ...(keys.list ? { list: (type) => keys.list!(type) } : {}),
+    ...(keys.listIds ? { listIds: (type) => keys.listIds!(type) } : {}),
   };
   return {
     state: { creds: handle.state.creds, keys: gatedKeys },
@@ -419,6 +460,7 @@ export function createBaileysClient(options: BaileysClientOptions): WaClient {
   let version: WAVersion | undefined;
   // Fetched once and reused, until WhatsApp answers 405 (version too old) or the answer was invalid.
   let versionSettled = options.fetchWaVersion === false;
+  let logoutInFlight: Promise<void> | undefined;
   const pendingWrites = new Set<Promise<unknown>>();
   const trackWrite = (write: Promise<unknown>): void => {
     pendingWrites.add(write);
@@ -552,9 +594,21 @@ export function createBaileysClient(options: BaileysClientOptions): WaClient {
     scheduleReconnect(delay);
   };
 
+  const closeSocket = (target: SocketLike | undefined): void => {
+    if (!target) return;
+    try {
+      void Promise.resolve(target.end(undefined)).catch(() => undefined);
+    } catch {
+      // already closed
+    }
+  };
+
   async function connect(): Promise<void> {
     generation += 1;
     const current = generation;
+    const previous = sock;
+    sock = undefined;
+    closeSocket(previous);
     await mkdir(authDir, { recursive: true, mode: 0o700 });
     const { state, saveCreds } = gateAuthHandle(
       await deps.loadAuthState(authDir),
@@ -625,12 +679,13 @@ export function createBaileysClient(options: BaileysClientOptions): WaClient {
 
     async sendText(phone, text) {
       const socket = connectedSocket();
-      let sent: proto.WebMessageInfo | undefined;
+      let sent: { key?: proto.IMessageKey | null; message?: proto.IMessage | null } | undefined;
       try {
         const jid = await lookupJid(socket, phone);
         if (!jid) throw new NotOnWhatsAppError();
         sent = await socket.sendMessage(jid, { text });
       } catch (error) {
+        jidCache.delete(phone);
         if (error instanceof NotOnWhatsAppError) throw error;
         throw asDisconnected(error);
       }
@@ -641,53 +696,74 @@ export function createBaileysClient(options: BaileysClientOptions): WaClient {
       return { id };
     },
 
-    async logout() {
-      clearReconnect();
-      clearCleanup();
-      const current = sock;
-      sock = undefined;
-      generation += 1; // ignore the events of the old socket from here on
-      if (current) {
+    logout() {
+      if (logoutInFlight) return logoutInFlight;
+      const run = (async () => {
+        clearReconnect();
+        clearCleanup();
+        const current = sock;
+        sock = undefined;
+        generation += 1; // ignore the events of the old socket from here on
+        if (current) {
+          let cancelTimeout: (() => void) | undefined;
+          try {
+            const logoutPromise = current.logout().then(
+              () => ({ status: 'done' as const }),
+              (error: unknown) => ({ status: 'error' as const, error }),
+            );
+            const outcome = await Promise.race([
+              logoutPromise,
+              new Promise<{ status: 'timeout' }>((resolve) => {
+                cancelTimeout = deps.setTimer(
+                  () => resolve({ status: 'timeout' }),
+                  LOGOUT_TIMEOUT_MS,
+                );
+              }),
+            ]);
+            if (outcome.status === 'timeout') {
+              logger.warn('logout request timed out; replacing the session anyway');
+            } else if (outcome.status === 'error') {
+              logger.warn(
+                { code: disconnectCode(outcome.error) },
+                'logout request failed; replacing the session anyway',
+              );
+            }
+          } finally {
+            cancelTimeout?.();
+          }
+          closeSocket(current);
+        }
+        // Writes the old session started before the cut-off land in the old folder first.
+        await Promise.allSettled([...pendingWrites]);
         try {
-          await current.logout();
+          await (deps.swapAuthDir
+            ? deps.swapAuthDir(authDir)
+            : swapAuthDir(authDir, { now: () => deps.now(), logger }));
         } catch (error) {
+          // Never stay "connected" without a socket: report the truth and retry with backoff
+          // (the old session is still in place, so the reconnect uses it).
+          setSnapshot({ state: 'disconnected', qr: null });
+          const plan = planAfterClose(undefined, reconnect, deps.now(), policy);
+          reconnect = plan.next;
+          const delay = plan.action.kind === 'reconnect' ? plan.action.delayMs : 0;
           logger.warn(
-            { code: disconnectCode(error) },
-            'logout request failed; replacing the session anyway',
+            { code: (error as NodeJS.ErrnoException).code, retry_in_ms: delay },
+            'could not move the WhatsApp session aside during logout; reconnecting',
           );
+          if (!stopped) scheduleReconnect(delay);
+          throw error;
         }
-        try {
-          current.end(undefined);
-        } catch {
-          // already closed
-        }
-      }
-      // Writes the old session started before the cut-off land in the old folder first.
-      await Promise.allSettled([...pendingWrites]);
-      try {
-        await (deps.swapAuthDir
-          ? deps.swapAuthDir(authDir)
-          : swapAuthDir(authDir, { now: () => deps.now(), logger }));
-      } catch (error) {
-        // Never stay "connected" without a socket: report the truth and retry with backoff
-        // (the old session is still in place, so the reconnect uses it).
+        jidCache.clear();
+        sentMessages.clear();
         setSnapshot({ state: 'disconnected', qr: null });
-        const plan = planAfterClose(undefined, reconnect, deps.now(), policy);
-        reconnect = plan.next;
-        const delay = plan.action.kind === 'reconnect' ? plan.action.delayMs : 0;
-        logger.warn(
-          { code: (error as NodeJS.ErrnoException).code, retry_in_ms: delay },
-          'could not move the WhatsApp session aside during logout; reconnecting',
-        );
-        if (!stopped) scheduleReconnect(delay);
-        throw error;
-      }
-      jidCache.clear();
-      sentMessages.clear();
-      setSnapshot({ state: 'disconnected', qr: null });
-      logger.info('WhatsApp session moved aside; starting over for a new QR code');
-      reconnect = INITIAL_RECONNECT_STATE;
-      if (!stopped) await connect();
+        logger.info('WhatsApp session moved aside; starting over for a new QR code');
+        reconnect = INITIAL_RECONNECT_STATE;
+        if (!stopped) await connect();
+      })();
+      logoutInFlight = run;
+      return run.finally(() => {
+        if (logoutInFlight === run) logoutInFlight = undefined;
+      });
     },
 
     onEvent(handler) {
@@ -698,20 +774,16 @@ export function createBaileysClient(options: BaileysClientOptions): WaClient {
       return { ...snapshot };
     },
 
-    stop() {
+    async stop() {
       stopped = true;
       clearReconnect();
       clearCleanup();
       generation += 1;
       const current = sock;
       sock = undefined;
-      try {
-        current?.end(undefined);
-      } catch {
-        // already closed
-      }
+      closeSocket(current);
       setSnapshot({ state: 'disconnected', qr: null });
-      return Promise.resolve();
+      await Promise.allSettled([...pendingWrites]);
     },
   };
 }
